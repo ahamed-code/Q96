@@ -71,43 +71,110 @@ with tab3:
 
 
 # --- Investment Tracker ---
+# --- Investment Tracker ---
 with tab4:
     st.header("Track Your Investments")
     uploaded = st.file_uploader("Upload CSV", type=["csv"])
     st.image('example.png', use_column_width=True)
     st.markdown("<h5 style='text-align: center;'>📄 Like the above example</h5>", unsafe_allow_html=True)
+
     if uploaded:
         try:
             df = pd.read_csv(uploaded)
             st.success("File uploaded!")
             st.dataframe(df.head())
 
-            if "Date" in df:
-                df["Date"] = pd.to_datetime(df["Date"], errors='coerce')
+            # Ensure Date is datetime
+            if "Date" in df.columns:
+                df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
                 df.dropna(subset=["Date"], inplace=True)
                 df.sort_values("Date", inplace=True)
-                st.line_chart(df.set_index("Date"))
 
-            if "Amount" in df:
-                total = df["Amount"].sum()
+                # 📊 Multi-line interactive chart (all numeric cols except Days)
+                numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+                if "Days" in numeric_cols:
+                    numeric_cols.remove("Days")
+                if numeric_cols:
+                    st.subheader("📊 Investment Data")
+                    st.line_chart(df.set_index("Date")[numeric_cols])
+
+            # Show summary & prediction
+            if "Amount" in df.columns and "Date" in df.columns:
+                total = float(df["Amount"].sum())
                 st.write(f"**Total Invested:** ₹{total:,.2f}")
-                if st.button("Predict Future Growth"):
+
+                if st.button("Predict Portfolio Growth"):
+                    # ✅ Compute portfolio values
+                    df["Axis_Value"] = df["Axis_NAV"] * df["Axis_Units"]
+                    df["Nifty_Value"] = df["NIFTY_NAV"] * df["NIFTY_Units"]
+
+                    # Group monthly instead of yearly (more points)
                     df_model = df.copy()
-                    df_model['Year'] = df_model['Date'].dt.year
-                    df_group = df_model.groupby("Year")["Amount"].sum().reset_index()
-                    X = df_group[['Year']]
-                    y = df_group['Amount']
-                    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
-                    model = xgb.XGBRegressor()
-                    model.fit(X_train, y_train)
-                    preds = model.predict(X_test)
-                    rmse = mean_squared_error(y_test, preds, squared=False)
-                    st.write(f"Model RMSE: ₹{rmse:,.2f}")
-                    future_years = pd.DataFrame({'Year': range(df_group['Year'].max()+1, df_group['Year'].max()+11)})
-                    future_preds = model.predict(future_years)
-                    st.line_chart(pd.DataFrame(future_preds, index=future_years['Year'], columns=["Predicted"]))
+                    df_model["Month"] = df_model["Date"].dt.to_period("M").dt.to_timestamp("M")
+                    df_group = df_model.groupby("Month", as_index=False)[["Axis_Value", "Nifty_Value"]].last()
+                    df_group["t"] = np.arange(len(df_group))
+
+                    # Future months (next 5 years = 60 months)
+                    periods = 60
+                    last_month = df_group["Month"].max()
+                    future_months = pd.date_range(start=last_month + pd.offsets.MonthEnd(1),
+                                                  periods=periods, freq="M")
+                    future_t = np.arange(df_group["t"].max() + 1,
+                                         df_group["t"].max() + 1 + periods).reshape(-1, 1)
+
+                    predictions = {}
+                    for col in ["Axis_Value", "Nifty_Value"]:
+                        X = df_group[["t"]].values
+                        y = df_group[col].values
+
+                        if len(df_group) >= 6:
+                            # Normal train/test split
+                            X_train, X_test, y_train, y_test = train_test_split(
+                                X, y, test_size=0.2, random_state=42, shuffle=False
+                            )
+                            model = xgb.XGBRegressor(
+                                n_estimators=300,
+                                learning_rate=0.05,
+                                max_depth=3,
+                                subsample=0.8,
+                                colsample_bytree=0.8,
+                                random_state=42,
+                                verbosity=0
+                            )
+                            model.fit(X_train, y_train)
+                            preds = model.predict(X_test)
+                            rmse = np.sqrt(mean_squared_error(y_test, preds))
+                            st.write(f"Model RMSE for {col}: ₹{rmse:,.2f}")
+                            predictions[col] = model.predict(future_t)
+                        elif len(df_group) >= 2:
+                            # Too few points → train on all data
+                            model = xgb.XGBRegressor(
+                                n_estimators=200,
+                                learning_rate=0.05,
+                                max_depth=3,
+                                random_state=42,
+                                verbosity=0
+                            )
+                            model.fit(X, y)
+                            predictions[col] = model.predict(future_t)
+                            st.info(f"⚠️ Limited data for {col}, trained without test split")
+                        else:
+                            st.warning(f"Not enough data for {col}")
+                            predictions[col] = np.array([np.nan] * periods)
+
+                    # 📊 Combine actual + predictions
+                    actual_df = df_group.set_index("Month")[["Axis_Value", "Nifty_Value"]]
+                    future_df = pd.DataFrame(predictions, index=future_months)
+                    combined = pd.concat([actual_df, future_df])
+
+                    st.subheader("📈 Portfolio Growth Forecast (Axis vs Nifty)")
+                    st.line_chart(combined)
+                    st.dataframe(future_df.head(10))
+
         except Exception as e:
             st.error(f"Error: {e}")
+
+
 
 # --- Retirement Planner ---
 with tab5:
